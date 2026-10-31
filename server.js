@@ -187,9 +187,9 @@ function penalise(m, why) {
   st.fails += 1;
   st.lastError = why;
   const low = String(why).toLowerCase();
-  const permanent = /\b(401|402|403|404)\b/.test(low)
-    || /model[_ -]?(unavailable|not[_ -]?found|deprecat|retired|invalid)/.test(low)
-    || /invalid api key|unauthorized|insufficient (balance|quota|credits)/.test(low);
+  const permanent = /\b(401|402|403|404|410)\b/.test(low)
+    || /model[_ -]?(unavailable|not[_ -]?found|deprecat|retired|invalid|end of life|no longer avail)/.test(low)
+    || /invalid api key|unauthorized|insufficient (balance|quota|credits)|gone/.test(low);
   const capacity = /\b(429|408)\b/.test(low)
     || /rate[_ -]?limit|too frequent|quota|capacity/.test(low);
   let mins;
@@ -198,16 +198,13 @@ function penalise(m, why) {
   } else if (capacity) {
     mins = Math.min(st.streak * cfg.backoffMin, MAX_BACKOFF_MIN);
   } else {
-    // TRANSIENT: no cooldown. Leave `until` untouched so the next request may pick it.
-    st.until = 0;
-    saveState();
-    console.error(`[free-ai] ${m.provider}/${m.model} -> transient (streak ${st.streak}), NO cooldown: ${why}`);
-    return;
+    // Non-permanent error (5xx, 400, 413, timeout, etc.): linear backoff
+    mins = Math.min(st.streak * cfg.backoffMin, MAX_BACKOFF_MIN);
   }
   st.until = now() + mins * 60000;
   saveState();
   console.error(`[free-ai] ${m.provider}/${m.model} -> cooling ${mins}m (streak ${st.streak}, `
-    + `${permanent ? 'PERMANENT' : 'capacity'}): ${why}`);
+    + `${permanent ? 'PERMANENT' : (capacity ? 'capacity' : 'error')}): ${why}`);
 }
 
 function succeeded(m) {
@@ -435,18 +432,9 @@ async function chat(body, cfgRes) {
 
       const text = await res.text().catch(() => '');
       const why = `http ${res.status}: ${text.slice(0, 160)}`;
-      // A provider that cannot parse/accept THIS body (size, unsupported fields) is a per-provider
-      // condition: route around it instead of returning its 400 to the caller.
-      const bodyRejected = (res.status === 400 || res.status === 413 || res.status === 422)
-        && /could not parse|malformed|not valid json|invalid json|too large|payload|context[_ ]length|maximum context|too many tokens/i.test(text);
-      if (isPenalty(res.status) || isModelUnavailable(res.status, text) || bodyRejected) {
-        penalise(m, why);
-        tried.push(`${m.provider}/${m.model} ${why}`);
-        continue;
-      }
-      // Not a quota problem: our request is wrong. Returning it is more useful than hiding it
-      // behind a fallback that will fail identically.
-      return { status: res.status, body: { error: { message: why, type: 'upstream_rejected', model: m.model } } };
+      penalise(m, why);
+      tried.push(`${m.provider}/${m.model} ${why}`);
+      continue;
     } catch (e) {
       clearTimeout(t);
       const why = e.name === 'AbortError' ? `timeout after ${(now() - started) / 1000}s` : (e.message || String(e));

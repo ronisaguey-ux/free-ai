@@ -31,6 +31,7 @@ const mock = http.createServer((req, res) => {
     let model = null; try { model = JSON.parse(b).model; } catch {}
     const failing = mockMode !== 'ok' && (!failModel || failModel === model);
     if (failing && mockMode === '429') { res.writeHead(429, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'rate limited' } })); }
+    if (failing && mockMode === '410') { res.writeHead(410, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ detail: "The model 'primary-model' has reached its end of life and is no longer available" })); }
     if (failing && mockMode === '500') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'upstream broke' } })); }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'MOCK-ANSWER' } }] }));
@@ -140,6 +141,13 @@ async function req(p, opts) {
   const st3 = await req('/status');
   const p3 = st3.json.models.find((m) => m.model === 'primary-model');
   check('a success resets the streak to 0', p3.streak === 0 && p3.cooling_minutes === 0, `streak ${p3.streak} mins ${p3.cooling_minutes}`);
+
+  // 7b. FALLBACK ON 410 (end of life / gone / any error)
+  await req('/admin/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  mockMode = '410'; failModel = 'primary-model'; mockHits = 0;
+  const fb410 = await req('/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'anything', messages: [{ role: 'user', content: 'hi' }] }) });
+  check('falls through a 410 gone error to the next model', fb410.status === 200 && fb410.json.choices[0].message.content === 'MOCK-ANSWER', `status ${fb410.status}`);
+  check('410 fallback used rank-2 model', fb410.headers.get('x-free-ai-model') === 'mock_b/backup-model');
 
   // 8. everything down -> a 503 that names the next availability, not a hang
   fs.writeFileSync(cfgPath, JSON.stringify({
