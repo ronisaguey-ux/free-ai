@@ -129,9 +129,15 @@ function loadModels() {
 // So they are dropped from the chain by default. FREEAI_WEBCHAT=1 puts them back for a
 // caller that has no direct access to those gateways.
 const _allModels = loadModels();
-const MODELS = process.env.FREEAI_WEBCHAT === '1'
+const _noWebchat = process.env.FREEAI_WEBCHAT === '1'
   ? _allModels
   : _allModels.filter((m) => m.provider !== 'oculus_webchat');
+// Agentic allowlist: small/weak models (4B-20B, "flash-lite", codestral, mistral-nemo...)
+// loop, drop tool calls and emit malformed arguments, so the chain never falls to them.
+let _allow = null;
+try { _allow = new Set(JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'agentic-allow.json'), 'utf8')).allow); }
+catch { _allow = null; }
+const MODELS = _allow ? _noWebchat.filter((m) => _allow.has(m.model)) : _noWebchat;
 
 // ── state ─────────────────────────────────────────────────────────────────────
 const STATE_FILE = process.env.FREEAI_STATE || path.join(ROOT, 'state.json');
@@ -205,6 +211,15 @@ function penalise(m, why) {
   saveState();
   console.error(`[free-ai] ${m.provider}/${m.model} -> cooling ${mins}m (streak ${st.streak}, `
     + `${permanent ? 'PERMANENT' : (capacity ? 'capacity' : 'error')}): ${why}`);
+}
+
+/** Every answered request, written to data/served.jsonl (append-only) and the console:
+ *  which upstream actually produced the reply, and how many attempts it took. */
+function logServed(m, tried, streamed) {
+  const rec = { ts: new Date().toISOString(), model: `${m.provider}/${m.model}`, attempts: tried.length + 1, streamed: !!streamed, skipped: tried.slice(-5) };
+  console.log(`[free-ai] served ${rec.model} (attempt ${rec.attempts}${rec.streamed ? ', stream' : ''})`);
+  try { fs.appendFileSync(path.join(ROOT, 'data', 'served.jsonl'), JSON.stringify(rec) + '\n'); }
+  catch (e) { console.error('[free-ai] could not write served log:', e.message); }
 }
 
 function succeeded(m) {
@@ -291,13 +306,54 @@ async function acquireRateSlot(provider) {
   rl.history.push(Date.now());
 }
 
+/**
+ * Agent clients replay their own history verbatim. OpenCode stores the model's hidden
+ * thinking on every assistant turn as `reasoning` / `reasoning_content` /
+ * `reasoning_details`, and providers that did not emit it reject the request outright
+ * (measured: groq 400 "property 'reasoning_content' is unsupported", mistral 422
+ * "extra_forbidden"). The field is a client-side artefact, never an upstream input, so
+ * strip it before forwarding. Same for `max_completion_tokens`: OpenCode sends its full
+ * output budget and groq refuses anything above 16384, which benched a healthy lane on
+ * every single turn. Clamp per model instead of losing the model.
+ */
+const STRIP_KEYS = ['reasoning', 'reasoning_content', 'reasoning_details', 'reasoningDetails'];
+
+function estimateTokens(body) {
+  try {
+    const msgs = JSON.stringify(body.messages || []).length;
+    const tools = body.tools ? JSON.stringify(body.tools).length : 0;
+    return Math.ceil((msgs + tools) / 3.4);
+  } catch { return 0; }
+}
+
+function prepPayload(m, body) {
+  const out = { ...body, model: m.model };
+  if (Array.isArray(out.messages)) {
+    out.messages = out.messages.map((msg) => {
+      if (!msg || typeof msg !== 'object') return msg;
+      let hit = false;
+      for (const k of STRIP_KEYS) if (k in msg) hit = true;
+      if (!hit) return msg;
+      const c = { ...msg };
+      for (const k of STRIP_KEYS) delete c[k];
+      return c;
+    });
+  }
+  const cap = Number(m.max_out || 8192);
+  for (const f of ['max_completion_tokens', 'max_tokens']) {
+    if (Number(out[f]) > cap) out[f] = cap;
+  }
+  return out;
+}
+
+const SESSION_ID = 'ses_freeai' + Math.random().toString(36).slice(2, 12);
 async function upstream(m, body, key, signal) {
   if (rateLimits[m.provider]) {
     await acquireRateSlot(m.provider);
   }
   const url = safeUpstreamUrl(m.base);
   if (!url) throw new Error(`refusing an unusable upstream base for ${m.provider}: ${String(m.base).slice(0, 40)}`);
-  const payload = { ...body, model: m.model };
+  const payload = prepPayload(m, body);
   return fetch(url, {
     method: 'POST',
     signal,
@@ -305,6 +361,7 @@ async function upstream(m, body, key, signal) {
       'content-type': 'application/json',
       ...(key ? { authorization: `Bearer ${key}` } : {}),
       'user-agent': 'free-ai/1.0',
+      ...((m.provider === 'opencode_go' || m.provider === 'zen_acct') ? { 'x-opencode-session': SESSION_ID } : {}),
       ...(m.provider === 'open_router' ? { 'http-referer': 'https://github.com/ronisaguey-ux/free-ai' } : {}),
     },
     body: JSON.stringify(payload),
@@ -353,6 +410,15 @@ async function chat(body, cfgRes) {
 
   for (const m of candidates) {
     const key = keyFor(m.provider);
+    // A declared context window is a hard filter: a 155k agent prompt sent to a 131k model
+    // is a guaranteed 400 that costs a full round trip. Skip it before spending the call.
+    if (m.context) {
+      const est = estimateTokens(body);
+      if (est > Number(m.context)) {
+        tried.push(`${m.provider}/${m.model} prompt ${est} > context ${m.context}`);
+        continue;
+      }
+    }
     const ctl = new AbortController();
     // 10-05: a per-model timeout, because one number cannot be right for every upstream.
     // The local webchat gateways legitimately need up to 400s (they wait on a real
@@ -376,7 +442,8 @@ async function chat(body, cfgRes) {
     const t = setTimeout(() => ctl.abort(), _toMs);
     const started = now();
     try {
-      const res = await upstream(m, body, _modelKeyOf(m, key), ctl.signal);
+      const upBody = { ...body, stream: false }; delete upBody.stream_options;
+      const res = await upstream(m, upBody, _modelKeyOf(m, key), ctl.signal);
       clearTimeout(t);
 
       if (res.ok) {
@@ -390,7 +457,7 @@ async function chat(body, cfgRes) {
         //
         // Only checkable on the buffered path: a stream cannot be inspected without
         // consuming it. An empty stream is still forwarded as-is.
-        if (!wantStream) {
+        if (true) {
           let parsed = null;
           try { parsed = await res.json(); } catch { parsed = null; }
           const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null;
@@ -406,12 +473,34 @@ async function chat(body, cfgRes) {
             continue;
           }
           succeeded(m);
+          logServed(m, tried, wantStream);
           cfgRes.setHeader('x-free-ai-model', `${m.provider}/${m.model}`);
           cfgRes.setHeader('x-free-ai-attempts', String(tried.length + 1));
           cfgRes.setHeader('content-type', res.headers.get('content-type') || 'application/json');
+          if (wantStream) {
+            // Providers disagree on streaming tool-call framing (Gemini omits tool_calls[].index and
+            // finishes with "stop"), which makes the client drop the call and show an empty turn.
+            // So we validate a buffered answer above and re-emit one canonical SSE stream here.
+            const cid = parsed.id || `chatcmpl-${Date.now()}`;
+            const base = { id: cid, object: 'chat.completion.chunk', created: parsed.created || Math.floor(Date.now() / 1000), model: parsed.model || m.model };
+            const ev = (delta, finish, extra = {}) => cfgRes.write(`data: ${JSON.stringify({ ...base, ...extra, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+            cfgRes.setHeader('content-type', 'text/event-stream');
+            cfgRes.setHeader('cache-control', 'no-cache');
+            cfgRes.writeHead(200);
+            ev({ role: 'assistant', content: '' }, null);
+            if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) ev({ reasoning_content: msg.reasoning_content }, null);
+            if (typeof content === 'string' && content) ev({ content }, null);
+            const tcs = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            tcs.forEach((tc, i) => ev({ tool_calls: [{ index: i, id: tc.id || `call_${Date.now()}_${i}`, type: 'function', function: { name: tc.function && tc.function.name, arguments: (tc.function && typeof tc.function.arguments === 'string') ? tc.function.arguments : JSON.stringify((tc.function && tc.function.arguments) || {}) } }] }, null));
+            ev({}, tcs.length ? 'tool_calls' : (choice.finish_reason === 'length' ? 'length' : 'stop'), parsed.usage ? { usage: parsed.usage } : {});
+            cfgRes.write('data: [DONE]\n\n');
+            cfgRes.end();
+            return { status: 200, streamed: true };
+          }
           return { status: 200, body: parsed };
         }
         succeeded(m);
+        logServed(m, tried, wantStream);
         cfgRes.setHeader('x-free-ai-model', `${m.provider}/${m.model}`);
         cfgRes.setHeader('x-free-ai-attempts', String(tried.length + 1));
         cfgRes.setHeader('content-type', res.headers.get('content-type') || 'application/json');
@@ -432,7 +521,17 @@ async function chat(body, cfgRes) {
 
       const text = await res.text().catch(() => '');
       const why = `http ${res.status}: ${text.slice(0, 160)}`;
-      penalise(m, why);
+      // A free-tier quota exhaustion is not a hiccup: the lane cannot answer until its window
+      // resets, so retrying it every 15 minutes costs the whole chain that latency on every
+      // turn. Bench it for an hour instead (measured: zen account free quota).
+      if (/free ?usage limit|FreeUsageLimit|insufficient_quota|daily limit/i.test(text)) {
+        penalise(m, why);
+        const cur = s(m);
+        state[m.model] = { ...cur, until: now() + 3600000, lastError: why };
+        saveState();
+      } else {
+        penalise(m, why);
+      }
       tried.push(`${m.provider}/${m.model} ${why}`);
       continue;
     } catch (e) {
