@@ -1,0 +1,18 @@
+{
+  "_comment": "Only models that can run a reliable multi-step tool-calling loop. Anything not listed is removed from the chain at load. Edit here, then restart free-ai.service.",
+  "allow": [
+    "hy4-flash-free", "deepseek-v4.1-flash-free", "nemotron-3.5-super-vl-free",
+    "gemini-2.5-flash",
+    "openai/gpt-oss-120b",
+    "MiniMaxAI/MiniMax-M2.7", "zai-org/GLM-5.3-Flash", "deepseek-ai/DeepSeek-V4-Flash-0731",
+    "nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "mistralai/mistral-large-4-1t-a52b",
+    "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-5-5",
+    "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash",
+    "deepseek-v4.1-flash:free", "deepseek-v4-flash:free",
+    "moonshotai/kimi-k2.7-code", "moonshotai/kimi-k2.6",
+    "z-ai/glm-5.2", "z-ai/glm-5.3-flash", "GLM-5.3-Flash", "DeepSeek-V4-Flash-0731",
+    "nvidia/nemotron-3-super-120b-a12b:free",
+    "deepseek-v4.1-flash"
+  ]
+}
