@@ -50,6 +50,9 @@ function loadConfig() {
     // models: an explicit list to override data/models.json. See README "add your own".
     models: cfg.models || null,
     providers: cfg.providers || {},
+    // HTTP-Referer sent to OpenRouter (it uses it for app attribution). Set it to
+    // your own project URL; empty means the header is omitted.
+    referer: cfg.referer ?? process.env.FREEAI_REFERER ?? '',
     backoffMin: cfg.backoffMin ?? BACKOFF_STEP_MIN,
   };
 }
@@ -362,7 +365,7 @@ async function upstream(m, body, key, signal) {
       ...(key ? { authorization: `Bearer ${key}` } : {}),
       'user-agent': 'free-ai/1.0',
       ...((m.provider === 'opencode_go' || m.provider === 'zen_acct') ? { 'x-opencode-session': SESSION_ID } : {}),
-      ...(m.provider === 'open_router' ? { 'http-referer': 'https://github.com/ronisaguey-ux/free-ai' } : {}),
+      ...(m.provider === 'open_router' && cfg.referer ? { 'http-referer': cfg.referer } : {}),
     },
     body: JSON.stringify(payload),
   });

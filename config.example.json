@@ -2,6 +2,8 @@
   "_comment": "Copy to config.json (gitignored). EVERY FIELD IS OPTIONAL - the keyless chain in data/models.json serves with no config at all. Add a key below and that provider's models join the chain automatically; see data/providers.json for the full catalogue of 89 providers with base URLs and signup links.",
   "port": 8790,
   "host": "127.0.0.1",
+  "_referer_comment": "HTTP-Referer sent to OpenRouter for app attribution. Set it to your own project URL; omit or leave empty and the header is not sent.",
+  "referer": "https://github.com/your-user/free-ai",
   "_keys_comment": "provider id -> key. A provider is only used once its key is here. A LIST of keys is rotated one per call.",
   "keys": {},
   "_keys_example": {
