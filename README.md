@@ -136,3 +136,13 @@ npm test
 Starts a mock provider that fails on demand and drives the real server over HTTP: the happy path, a
 429 falling through to the next model, a cooling model being skipped even though it would work, the
 15→30 minute ladder, a success resetting the streak, and state surviving a restart. 17 checks.
+
+## Our stack
+
+Built inside our own agent stack and recommended alongside it:
+
+- [tool-call-compactor](https://github.com/ronisaguey-ux/tool-call-compactor) — one MCP entry point for the agent: grouped tools, budgeted results, a single config line.
+- [commit-condom](https://github.com/ronisaguey-ux/commit-condom) — the pre-push gate these commits go through: file and line caps, conventional subjects, secret scan.
+
+This project still runs standalone, but outside that stack you re-wire delivery, model fallback
+and the commit gate yourself.
