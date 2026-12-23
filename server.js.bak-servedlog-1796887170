@@ -318,3 +318,323 @@ function estimateTokens(body) {
 }
 
 function prepPayload(m, body) {
+  const out = { ...body, model: m.model };
+  if (Array.isArray(out.messages)) {
+    out.messages = out.messages.map((msg) => {
+      if (!msg || typeof msg !== 'object') return msg;
+      let hit = false;
+      for (const k of STRIP_KEYS) if (k in msg) hit = true;
+      if (!hit) return msg;
+      const c = { ...msg };
+      for (const k of STRIP_KEYS) delete c[k];
+      return c;
+    });
+  }
+  const cap = Number(m.max_out || 8192);
+  for (const f of ['max_completion_tokens', 'max_tokens']) {
+    if (Number(out[f]) > cap) out[f] = cap;
+  }
+  return out;
+}
+
+const SESSION_ID = 'ses_freeai' + Math.random().toString(36).slice(2, 12);
+async function upstream(m, body, key, signal) {
+  if (rateLimits[m.provider]) {
+    await acquireRateSlot(m.provider);
+  }
+  const url = safeUpstreamUrl(m.base);
+  if (!url) throw new Error(`refusing an unusable upstream base for ${m.provider}: ${String(m.base).slice(0, 40)}`);
+  const payload = prepPayload(m, body);
+  return fetch(url, {
+    method: 'POST',
+    signal,
+    headers: {
+      'content-type': 'application/json',
+      ...(key ? { authorization: `Bearer ${key}` } : {}),
+      'user-agent': 'free-ai/1.0',
+      ...((m.provider === 'opencode_go' || m.provider === 'zen_acct') ? { 'x-opencode-session': SESSION_ID } : {}),
+      ...(m.provider === 'open_router' ? { 'http-referer': 'https://github.com/ronisaguey-ux/free-ai' } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+/** A failure that means "this model is used up", not "your request was malformed". */
+function isPenalty(status) {
+  return status === 401 || status === 402 || status === 403 || status === 404 || status === 408 || status === 429 || status >= 500;
+}
+
+/**
+ * A 400 is normally the caller's fault and must NOT be hidden behind a fallback. But providers
+ * also use 400 for "this model is not available", which is a per-model condition and exactly
+ * what the chain exists to route around. Measured live: llm7 answers 400 model_unavailable and
+ * the chain stopped dead. The distinction has to be made on the body, because the status code
+ * alone cannot tell the two apart.
+ */
+function isModelUnavailable(status, text) {
+  if (status !== 400 && status !== 422) return false;
+  return /model[_ -]?(unavailable|not[_ -]?found|deprecat|retired|invalid)/i.test(text)
+      || /unknown model|unsupported model|model[^"]{0,40}not[^"]{0,20}(available|supported|exist)/i.test(text);
+}
+
+// ── request handling ──────────────────────────────────────────────────────────
+async function chat(body, cfgRes) {
+  const wantStream = !!body.stream;
+  const tried = [];
+  const candidates = chain({ prefer: body.model });
+
+  if (!candidates.length) {
+    const soonest = [...MODELS].sort((a, b) => s(a).until - s(b).until)[0];
+    return {
+      status: 503,
+      body: {
+        error: {
+          message: 'every model is cooling down',
+          type: 'no_model_available',
+          candidates_configured: MODELS.length,
+          next_available: soonest ? { model: soonest.model, in_minutes: minsLeft(soonest) } : null,
+          hint: 'configure more providers in config.json, or POST /admin/reset',
+        },
+      },
+    };
+  }
+
+  for (const m of candidates) {
+    const key = keyFor(m.provider);
+    // A declared context window is a hard filter: a 155k agent prompt sent to a 131k model
+    // is a guaranteed 400 that costs a full round trip. Skip it before spending the call.
+    if (m.context) {
+      const est = estimateTokens(body);
+      if (est > Number(m.context)) {
+        tried.push(`${m.provider}/${m.model} prompt ${est} > context ${m.context}`);
+        continue;
+      }
+    }
+    const ctl = new AbortController();
+    // 10-05: a per-model timeout, because one number cannot be right for every upstream.
+    // The local webchat gateways legitimately need up to 400s (they wait on a real
+    // browser), while a remote API answers in seconds. One flat 180s meant the
+    // oculus_webchat entries timed out on EVERY call - measured 4 in a row at exactly
+    // 180.001s - which benched nothing (they are transient now) but wasted a full 3
+    // minutes of the router's time on each attempt and made the router report
+    // "every model is cooling down" to callers.
+    // A model may carry its own `timeout_ms`; else the provider prefix decides.
+    // 10-05: the REMOTE default is 45s, not 180s. Measured under the engine's load: the
+    // router's own median round trip is 3.3s, but 34 draws in 45 minutes spent over 250s
+    // and 66 spent over 100s - all of it waiting on a candidate that had already gone
+    // quiet. A free endpoint that has not answered in 45s is not slow, it is gone, and the
+    // chain should move to the next candidate while there is still budget left to use it.
+    // The local webchat gateways keep their 420s, because there the browser really is
+    // thinking and a long wait is the correct behaviour.
+    const _toMs = Number(m.timeout_ms
+      || (m.provider === 'oculus_webchat' ? 420000 : 0)
+      || (m.provider === 'deepseek' ? 8000 : 0)
+      || process.env.FREEAI_TIMEOUT_MS || 45000);
+    const t = setTimeout(() => ctl.abort(), _toMs);
+    const started = now();
+    try {
+      const upBody = { ...body, stream: false }; delete upBody.stream_options;
+      const res = await upstream(m, upBody, _modelKeyOf(m, key), ctl.signal);
+      clearTimeout(t);
+
+      if (res.ok) {
+        // An HTTP 200 is not an answer. Reasoning models intermittently return a
+        // well-formed response whose assistant content is EMPTY (finish_reason
+        // "length" after the hidden thinking ate the budget), and counting that as a
+        // success stops the chain at a model that produced nothing — the caller sees
+        // an empty reply, or a JSON parse failure, from a router whose whole contract
+        // is "the first model that ANSWERS wins". Measured on this box: the same
+        // prompt returned valid JSON twice and empty on the third call.
+        //
+        // Only checkable on the buffered path: a stream cannot be inspected without
+        // consuming it. An empty stream is still forwarded as-is.
+        if (true) {
+          let parsed = null;
+          try { parsed = await res.json(); } catch { parsed = null; }
+          const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+          const msg = choice && choice.message ? choice.message : null;
+          const content = msg ? msg.content : null;
+          const hasText = typeof content === 'string' ? content.trim().length > 0
+            : Array.isArray(content) && content.length > 0;
+          const hasTools = msg && (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
+          if (!hasText && !hasTools) {
+            const why = 'empty completion (http 200, no content)';
+            penalise(m, why);
+            tried.push(`${m.provider}/${m.model} ${why}`);
+            continue;
+          }
+          succeeded(m);
+          cfgRes.setHeader('x-free-ai-model', `${m.provider}/${m.model}`);
+          cfgRes.setHeader('x-free-ai-attempts', String(tried.length + 1));
+          cfgRes.setHeader('content-type', res.headers.get('content-type') || 'application/json');
+          if (wantStream) {
+            // Providers disagree on streaming tool-call framing (Gemini omits tool_calls[].index and
+            // finishes with "stop"), which makes the client drop the call and show an empty turn.
+            // So we validate a buffered answer above and re-emit one canonical SSE stream here.
+            const cid = parsed.id || `chatcmpl-${Date.now()}`;
+            const base = { id: cid, object: 'chat.completion.chunk', created: parsed.created || Math.floor(Date.now() / 1000), model: parsed.model || m.model };
+            const ev = (delta, finish, extra = {}) => cfgRes.write(`data: ${JSON.stringify({ ...base, ...extra, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+            cfgRes.setHeader('content-type', 'text/event-stream');
+            cfgRes.setHeader('cache-control', 'no-cache');
+            cfgRes.writeHead(200);
+            ev({ role: 'assistant', content: '' }, null);
+            if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) ev({ reasoning_content: msg.reasoning_content }, null);
+            if (typeof content === 'string' && content) ev({ content }, null);
+            const tcs = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            tcs.forEach((tc, i) => ev({ tool_calls: [{ index: i, id: tc.id || `call_${Date.now()}_${i}`, type: 'function', function: { name: tc.function && tc.function.name, arguments: (tc.function && typeof tc.function.arguments === 'string') ? tc.function.arguments : JSON.stringify((tc.function && tc.function.arguments) || {}) } }] }, null));
+            ev({}, tcs.length ? 'tool_calls' : (choice.finish_reason === 'length' ? 'length' : 'stop'), parsed.usage ? { usage: parsed.usage } : {});
+            cfgRes.write('data: [DONE]\n\n');
+            cfgRes.end();
+            return { status: 200, streamed: true };
+          }
+          return { status: 200, body: parsed };
+        }
+        succeeded(m);
+        cfgRes.setHeader('x-free-ai-model', `${m.provider}/${m.model}`);
+        cfgRes.setHeader('x-free-ai-attempts', String(tried.length + 1));
+        cfgRes.setHeader('content-type', res.headers.get('content-type') || 'application/json');
+        if (wantStream && res.body) {
+          const reader = res.body.getReader();
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              cfgRes.write(Buffer.from(value));
+            }
+          } catch { /* client went away */ }
+          cfgRes.end();
+          return { status: 200, streamed: true };
+        }
+        return { status: 200, body: await res.json() };
+      }
+
+      const text = await res.text().catch(() => '');
+      const why = `http ${res.status}: ${text.slice(0, 160)}`;
+      // A free-tier quota exhaustion is not a hiccup: the lane cannot answer until its window
+      // resets, so retrying it every 15 minutes costs the whole chain that latency on every
+      // turn. Bench it for an hour instead (measured: zen account free quota).
+      if (/free ?usage limit|FreeUsageLimit|insufficient_quota|daily limit/i.test(text)) {
+        penalise(m, why);
+        const cur = s(m);
+        state[m.model] = { ...cur, until: now() + 3600000, lastError: why };
+        saveState();
+      } else {
+        penalise(m, why);
+      }
+      tried.push(`${m.provider}/${m.model} ${why}`);
+      continue;
+    } catch (e) {
+      clearTimeout(t);
+      const why = e.name === 'AbortError' ? `timeout after ${(now() - started) / 1000}s` : (e.message || String(e));
+      penalise(m, why);
+      tried.push(`${m.provider}/${m.model} ${why}`);
+    }
+  }
+
+  return {
+    status: 503,
+    body: { error: { message: 'every configured model failed', type: 'all_models_failed', tried } },
+  };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let n = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      n += c.length;
+      if (n > 256 * 1024 * 1024) { reject(new Error('request too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function send(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const p = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (p === '/health') return send(res, 200, { ok: true, models: MODELS.length, ready: chain().length, version: '1.0.0' });
+
+  if (p === '/v1/models') {
+    const list = [...MODELS].sort((a, b) => a.rank - b.rank).map((m) => ({
+      id: m.model, object: 'model', owned_by: m.provider, x_free_ai: {
+        rank: m.rank, provider: m.provider, ready: !cooling(m) && !!(m.no_key || keyFor(m.provider)),
+        cooldown_minutes: minsLeft(m), failures_in_a_row: s(m).streak, calls: s(m).calls, ok: s(m).ok,
+      },
+    }));
+    return send(res, 200, { object: 'list', data: list });
+  }
+
+  if (p === '/status') {
+    return send(res, 200, {
+      config_file: cfg.file,
+      backoff: `linear, ${cfg.backoffMin} min per consecutive failure, max ${MAX_BACKOFF_MIN} min`,
+      ready: chain().length,
+      total: MODELS.length,
+      models: [...MODELS].sort((a, b) => a.rank - b.rank).map((m) => ({
+        rank: m.rank, model: m.model, provider: m.provider,
+        key: m.no_key ? 'none needed' : (keyFor(m.provider) ? 'set' : 'MISSING'),
+        cooling_minutes: minsLeft(m), streak: s(m).streak, calls: s(m).calls, ok: s(m).ok,
+        last_error: s(m).lastError || null,
+      })),
+    });
+  }
+
+  if (p === '/admin/reset' && req.method === 'POST') {
+    const raw = await readBody(req).catch(() => '{}');
+    let body = {};
+    try { body = JSON.parse(raw || '{}'); } catch { /* reset all */ }
+    const which = body.model || null;
+    // expire:true clears the cooldown but KEEPS the failure streak, so the next failure is
+    // punished at the next step of the ladder. That is how "let it try again now" is
+    // expressed, and it is the only way to reach streak 2 without waiting 15 real minutes.
+    const expireOnly = body.expire === true;
+    let n = 0;
+    for (const m of MODELS) {
+      if (which && m.model !== which) continue;
+      const cur = s(m);
+      state[m.model] = expireOnly
+        ? { ...cur, until: 0 }
+        : { ...cur, streak: 0, until: 0, lastError: null };
+      n++;
+    }
+    saveState();
+    return send(res, 200, { reset: n, mode: expireOnly ? 'expired cooldown, kept streak' : 'full reset' });
+  }
+
+  if (p === '/v1/chat/completions' && req.method === 'POST') {
+    let body;
+    try { body = JSON.parse(await readBody(req)); }
+    catch (e) { return send(res, 400, { error: { message: `invalid JSON: ${e.message}` } }); }
+    if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || body.messages.length === 0) {
+      return send(res, 400, { error: { message: "Invalid request: 'messages' field is required and must be a non-empty array", type: "invalid_request_error" } });
+    }
+    try {
+      const out = await chat(body, res);
+      if (out.streamed) return;
+      return send(res, out.status, out.body);
+    } catch (e) {
+      if (!res.headersSent) return send(res, 500, { error: { message: e.message } });
+      return res.end();
+    }
+  }
+
+  send(res, 404, { error: { message: `no route ${p}`, routes: ['POST /v1/chat/completions', 'GET /v1/models', 'GET /status', 'POST /admin/reset', 'GET /health'] } });
+});
+
+loadState();
+server.listen(cfg.port, cfg.host, () => {
+  const ready = chain();
+  console.log(`free-ai on http://${cfg.host}:${cfg.port}`);
+  console.log(`  ${MODELS.length} models across ${new Set(MODELS.map((m) => m.provider)).size} providers, ${ready.length} ready`);
+  console.log(`  backoff: ${cfg.backoffMin} min x consecutive failures (linear)`);
+  if (!cfg.keys || !Object.keys(cfg.keys).length) {
+    console.log(`  no keys configured — ${MODELS.filter((m) => m.no_key).length} no-key models will still serve`);
