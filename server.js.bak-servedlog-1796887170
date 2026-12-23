@@ -638,3 +638,5 @@ server.listen(cfg.port, cfg.host, () => {
   console.log(`  backoff: ${cfg.backoffMin} min x consecutive failures (linear)`);
   if (!cfg.keys || !Object.keys(cfg.keys).length) {
     console.log(`  no keys configured — ${MODELS.filter((m) => m.no_key).length} no-key models will still serve`);
+  }
+});
