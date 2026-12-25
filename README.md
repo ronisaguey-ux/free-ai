@@ -1,5 +1,10 @@
 # free-ai
 
+
+***NOTE*** This repo is no longer maintained by me
+
+
+
 One local endpoint in front of every free LLM tier. A ranked model list, automatic fallback, and a
 linear cooldown per model. **Zero dependencies.**
 
