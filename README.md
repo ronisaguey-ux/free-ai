@@ -1,7 +1,7 @@
 # free-ai
 
 
-***NOTE*** This repo is no longer maintained by me
+***NOTE This repo is no longer maintained by me***
 
 
 
